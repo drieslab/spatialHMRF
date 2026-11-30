@@ -87,3 +87,14 @@ test_that("few features on different scales: feature z-score, no singular fit", 
     expect_identical(ff$class, fs$class)
     expect_gt(ari(ff$class, s$dom), 0.8)
 })
+
+test_that("many features: the densities still tell the domains apart", {
+    s <- sim_tissue(n = 300, seed = 3)
+    set.seed(3)
+    m <- 1000L
+    y <- matrix(rnorm(300 * m), 300) + c(-0.3, 0.3)[s$dom]
+    rownames(y) <- rownames(s$y)
+    fit <- hmrf(y, s$net, k = 2, beta = 2, zscore = "none", nstart = 5)
+    expect_gt(ari(fit$class, s$dom), 0.9)
+    expect_true(is.finite(fit$likelihood))
+})
