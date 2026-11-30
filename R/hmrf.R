@@ -170,18 +170,21 @@ hmrf_init <- function(y, k, nstart = 200L, seed = 100L, subsample = 20000L,
 }
 
 .hmrf_damp <- function(sigma, factor, cutoff, start = 1e-4) {
-    if (det(sigma) >= cutoff) return(NULL)
+    # det() on the log scale: it under- or overflows with many features
+    ld <- function(x) as.numeric(determinant(x, logarithm = TRUE)$modulus)
+    lc <- log(cutoff)
+    if (ld(sigma) >= lc) return(NULL)
     eye <- diag(nrow(sigma))
     damp <- start
-    if (det(sigma + eye * damp) < cutoff) {
+    if (ld(sigma + eye * damp) < lc) {
         repeat {
             damp <- damp * factor
-            if (det(sigma + eye * damp) > cutoff) break
+            if (ld(sigma + eye * damp) > lc) break
         }
     } else {
         repeat {
             damp <- damp / factor
-            if (det(sigma + eye * damp) < cutoff) {
+            if (ld(sigma + eye * damp) < lc) {
                 damp <- damp * factor
                 break
             }
@@ -190,22 +193,27 @@ hmrf_init <- function(y, k, nstart = 200L, seed = 100L, subsample = 20000L,
     damp
 }
 
-# Gaussian densities of every cell under every domain (clipped as smfishHmrf)
-.hmrf_density <- function(y, mu, sigma, damp) {
+# Gaussian log densities of every cell under every domain. Kept on the log
+# scale: with many features every density underflows exp().
+.hmrf_logdensity <- function(y, mu, sigma, damp) {
     n <- nrow(y)
     m <- ncol(y)
     k <- ncol(mu)
-    den <- matrix(0, n, k)
+    logden <- matrix(0, n, k)
+    yt <- t(y)
     for (j in seq_len(k)) {
         r <- .hmrf_chol(sigma[, , j], damp[j])
-        ri <- backsolve(r, diag(m))
-        yr <- y %*% ri
-        c0 <- drop(mu[, j] %*% ri)
-        maha <- rowSums(yr * yr) - 2 * drop(yr %*% c0) + sum(c0 * c0)
-        e <- -0.5 * maha - ((m / 2) * log(2 * pi) + sum(log(diag(r))))
-        den[, j] <- exp(pmin(700, pmax(e, -700)))
+        z <- backsolve(r, yt - mu[, j], transpose = TRUE)
+        logden[, j] <- -0.5 * colSums(z * z) -
+            ((m / 2) * log(2 * pi) + sum(log(diag(r))))
     }
-    den
+    logden
+}
+
+# row-wise exp(x) / rowSums(exp(x)), computed without overflow
+.hmrf_softmax <- function(x) {
+    p <- exp(x - x[cbind(seq_len(nrow(x)), max.col(x, "first"))])
+    p / rowSums(p)
 }
 
 # Cholesky factor of sigma + damp * I. A domain's covariance can lose
@@ -236,28 +244,28 @@ hmrf_init <- function(y, k, nstart = 200L, seed = 100L, subsample = 20000L,
     mu <- init$mu
     sigma <- init$sigma
     damp <- init$damp
-    z <- .hmrf_onehot(max.col(.hmrf_density(y, mu, sigma, damp)), k)
+    z <- .hmrf_onehot(max.col(.hmrf_logdensity(y, mu, sigma, damp)), k)
     it <- 0L
     cl_old <- max.col(z, "first")
+    # the blocks' rows of the adjacency do not change: subset them once
+    adj_b <- lapply(blocks, function(b) adj[b, , drop = FALSE])
     repeat {
         it <- it + 1L
         mu_old <- mu
         sigma_old <- sigma
-        den <- .hmrf_density(y, mu, sigma, damp)
-        logden <- log(den)
+        logden <- .hmrf_logdensity(y, mu, sigma, damp)
+        logden_b <- lapply(blocks, function(b) logden[b, , drop = FALSE])
         for (s in seq_len(n_icm)) {
-            for (b in blocks) {
-                ni <- as.matrix(adj[b, , drop = FALSE] %*% z)
-                cl <- max.col(logden[b, , drop = FALSE] + beta * ni,
+            for (i in seq_along(blocks)) {
+                ni <- as.matrix(adj_b[[i]] %*% z)
+                cl <- max.col(logden_b[[i]] + beta * ni,
                     ties.method = "first")
-                z[b, ] <- .hmrf_onehot(cl, k)
+                z[blocks[[i]], ] <- .hmrf_onehot(cl, k)
             }
         }
         nij <- as.matrix(adj %*% z)
-        prob <- den * exp(beta * nij)
-        prob <- prob / rowSums(prob)
-        prob[!is.finite(rowSums(prob)), ] <- 1 / k
-        unnorm <- den * exp(pmin(700, pmax(beta * nij, -700)))
+        lp <- logden + beta * nij
+        prob <- .hmrf_softmax(lp)
         w <- colSums(prob)
         mu_new <- crossprod(y, prob) %*% diag(1 / w, k)
         for (j in which(w > 1e-8)) {  # an emptied domain keeps its estimates
@@ -272,7 +280,10 @@ hmrf_init <- function(y, k, nstart = 200L, seed = 100L, subsample = 20000L,
             .hmrf_relerr(sigma_old, sigma) < err) || flipped < label_tol ||
             it > maxit) break
     }
-    t_prob <- colMeans(unnorm / rowSums(unnorm))
+    # log(rowSums(exp(lp) * t_prob)), summed over cells
+    t_prob <- colMeans(prob)
+    lt <- sweep(lp, 2L, log(t_prob), "+")
+    mx <- lt[cbind(seq_len(nrow(lt)), max.col(lt, "first"))]
     list(class = max.col(prob, "first"), prob = prob, mu = mu, sigma = sigma,
-        likelihood = sum(log(unnorm %*% t_prob)), iterations = it)
+        likelihood = sum(mx + log(rowSums(exp(lt - mx)))), iterations = it)
 }
